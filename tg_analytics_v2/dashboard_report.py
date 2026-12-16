@@ -577,21 +577,21 @@ function renderPaidSlide(title, color, paid_ch) {{
     // сколько строк (4 или 14): чем их больше, тем компактнее строки
     // (в разумных пределах — шрифт уменьшается лишь слегка).
     const tableY   = hasCharts ? (chartsY + chartsH + 0.18) : chartsY;
-    const headerH  = 0.28;
+    const headerH  = 0.40;   // двухстрочные заголовки колонок
     const tableBottomLimit = FOOTER_Y - 0.08;   // небольшой запас перед подвалом
     const availForRows = tableBottomLimit - tableY - headerH;
-    const rowH = Math.max(0.16, Math.min(0.27, availForRows / Math.max(paid_ch.length, 1)));
-    const rowFontSize = rowH >= 0.24 ? 8.5 : (rowH >= 0.20 ? 7.5 : 6.5);
+    const rowH = Math.max(0.12, Math.min(0.27, availForRows / Math.max(paid_ch.length, 1)));
+    const rowFontSize = rowH >= 0.24 ? 8.5 : (rowH >= 0.20 ? 7.5 : (rowH >= 0.15 ? 6.5 : 5.5));
 
-    const cols       = ["Площадка","Дата","Стоимость","Охват","Приток","CPV","CPF"];
-    const colRatios  = [3.5, 1.3, 1.5, 1.2, 1.2, 1.2, 1.2];
+    const cols       = ["Площадка","Дата","Стоимость","Охват","Переходы на сайт","Приток подписчиков / заявок","CPV","CPF / CPL"];
+    const colRatios  = [3.2, 1.2, 1.4, 1.1, 1.3, 1.6, 1.0, 1.1];
     const ratioSum   = colRatios.reduce((a,b) => a+b, 0);
     const colW2      = colRatios.map(r => r/ratioSum*bodyW);   // растянуто на всю ширину
 
     let tx = bodyX;
     cols.forEach((c, i) => {{
         s.addShape(pres.shapes.RECTANGLE, {{ x:tx, y:tableY, w:colW2[i], h:headerH, fill:{{ color }} }});
-        s.addText(c, {{ x:tx, y:tableY, w:colW2[i], h:headerH, align:"center", valign:"middle", fontSize:9, bold:true, color:WHITE }});
+        s.addText(c, {{ x:tx, y:tableY, w:colW2[i], h:headerH, align:"center", valign:"middle", fontSize:8, bold:true, color:WHITE }});
         tx += colW2[i];
     }});
     paid_ch.forEach((p, ri) => {{
@@ -603,6 +603,7 @@ function renderPaidSlide(title, color, paid_ch) {{
             fmtDate(p.date),
             p.budget ? p.budget.toLocaleString("ru")+" ₽" : "—",
             p.reach  ? p.reach.toLocaleString("ru") : "—",
+            p.site_clicks ? p.site_clicks.toLocaleString("ru") : "—",
             p.inflow ? p.inflow.toLocaleString("ru") : "—",
             p.cpv    ? p.cpv+" ₽"  : "—",
             p.cpf    ? p.cpf+" ₽"  : "—",

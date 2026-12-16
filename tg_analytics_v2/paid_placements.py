@@ -20,9 +20,16 @@ paid_placements.py — чтение платных размещений из Goo
     H(7):  Охват
     I(8):  CPV    — игнорируется (считаем сами)
     J(9):  CPM    — игнорируется (считаем сами)
-    K(10): Приток подписчиков/заявок
-    L(11): CPF/CPL — игнорируется (считаем сами)
-    M(12): Формат — берём как есть ("папка", "пост", "1 бот" и т.д.)
+    K(10): Переходы на сайт — просто число, в формулах НЕ участвует
+           (нет данных → "—"). Колонка может отсутствовать (старый формат).
+    L(11): Приток подписчиков/заявок
+    M(12): CPF/CPL — игнорируется (считаем сами: Стоимость / Приток)
+    N(13): Формат — берём как есть ("папка", "пост", "1 бот" и т.д.)
+
+Колонки определяются ПО НАЗВАНИЯМ в строке-шапке (Стоимость, Охват,
+Переходы на сайт, Приток...), поэтому вставка/удаление столбцов в таблице
+ничего не ломает. Если шапки в данных нет — берутся позиции по умолчанию
+(DEFAULT_COLS; для старого формата без «Переходов» — LEGACY_COLS).
 
 Строки пропускаются если нет ни стоимости ни охвата (запланированные без результатов).
 CPV/CPM/CPF скрипт считает сам из стоимости и охвата/притока.
@@ -48,8 +55,43 @@ COL_BUDGET   = 6   # Стоимость
 COL_REACH    = 7   # Охват
 # COL_CPV    = 8   # CPV — считаем сами
 # COL_CPM    = 9   # CPM — считаем сами
-COL_INFLOW   = 10  # Приток подписчиков/заявок
-# COL_CPF    = 11  # CPF — считаем сами
+COL_SITE     = 10  # Переходы на сайт (только число, без формул)
+COL_INFLOW   = 11  # Приток подписчиков/заявок
+# COL_CPF    = 12  # CPF — считаем сами
+
+DEFAULT_COLS = {"platform": 0, "link": 1, "date": 2, "budget": 6, "reach": 7,
+                "site": 10, "inflow": 11}
+LEGACY_COLS  = {"platform": 0, "link": 1, "date": 2, "budget": 6, "reach": 7,
+                "site": None, "inflow": 10}   # формат до появления «Переходов»
+
+# Подстроки названий шапки (в нижнем регистре) → ключ колонки
+_HEADER_KEYS = [
+    ("site",   ("переход", "клики на сайт")),
+    ("inflow", ("приток", "заявок")),
+    ("budget", ("стоимость", "бюджет")),
+    ("reach",  ("охват",)),
+    ("date",   ("дата",)),
+    ("link",   ("ссылк",)),
+]
+
+
+def _detect_columns(row: list) -> dict | None:
+    """Если строка похожа на шапку таблицы (≥3 известных названия) —
+    вернуть {ключ: индекс}. «Ср. охват» не путаем с «Охват»; CPV/CPM/CPF
+    пропускаем."""
+    cols: dict = {"platform": 0}
+    for i, cell in enumerate(row):
+        t = str(cell).strip().lower() if cell is not None else ""
+        if not t or t.startswith(("cp", "ср")) or "ср." in t:
+            continue
+        for key, subs in _HEADER_KEYS:
+            if key not in cols and any(sub in t for sub in subs):
+                cols[key] = i
+                break
+    if len(cols) - 1 >= 3 and "budget" in cols and "inflow" in cols:
+        cols.setdefault("site", None)
+        return cols
+    return None
 
 LOCAL_PLACEMENTS_PATH = Path(os.getenv("REGISTRY_DIR", "registry")) / "paid_placements.json"
 ALIASES_PATH = Path("paid_channel_aliases.csv")
@@ -186,10 +228,18 @@ def _parse_rows(rows: list, channels_config: dict,
     result_by_key: dict = {}
     unmatched_headers: list = []
     current_key = None
+    cols = None   # карта колонок: из шапки, иначе по умолчанию
 
     for row in rows:
         if not row or all(str(v).strip() == "" for v in row if v is not None):
             continue
+
+        detected = _detect_columns(row)
+        if detected:           # строка-шапка: запоминаем колонки, это не данные
+            cols = detected
+            continue
+        if cols is None:
+            cols = DEFAULT_COLS
 
         platform_val = str(row[0]).strip() if row and row[0] is not None else ""
 
@@ -209,16 +259,21 @@ def _parse_rows(rows: list, channels_config: dict,
         if not current_key:
             continue
 
-        row_date = _parse_date(row[COL_DATE] if len(row) > COL_DATE else None, year_hint)
+        def _cell(key):
+            i = cols.get(key)
+            return row[i] if i is not None and len(row) > i else None
+
+        row_date = _parse_date(_cell("date"), year_hint)
         if not row_date:
             continue
         if date_from_str and date_to_str and not (date_from_str <= row_date <= date_to_str):
             continue
 
-        budget = _parse_num(row[COL_BUDGET]) if len(row) > COL_BUDGET else None
-        reach  = _parse_num(row[COL_REACH])  if len(row) > COL_REACH  else None
-        inflow = _parse_num(row[COL_INFLOW]) if len(row) > COL_INFLOW else None
-        link   = str(row[COL_LINK]).strip()  if len(row) > COL_LINK and row[COL_LINK] else ""
+        budget = _parse_num(_cell("budget"))
+        reach  = _parse_num(_cell("reach"))
+        inflow = _parse_num(_cell("inflow"))
+        site   = _parse_num(_cell("site"))      # только число, в формулах не участвует
+        link   = str(_cell("link") or "").strip()
         p_type = _placement_type(platform_val)
 
         placement = {
@@ -228,6 +283,7 @@ def _parse_rows(rows: list, channels_config: dict,
             "budget":         budget,
             "reach":          reach,
             "inflow":         inflow,
+            "site_clicks":    site,
             "placement_type": p_type or "пост",
             "cpv":            _cpv(budget, reach),
             "cpf":            _cpf(budget, inflow),
@@ -334,7 +390,7 @@ def get_paid_placements(channel: str, date_from, date_to) -> list[dict]:
 
     rows = _fetch_google_rows(month_label)
     if rows and len(rows) >= 2:
-        by_key, _ = _parse_rows(rows[1:], channels_config, df_str, dt_str, year_hint)
+        by_key, _ = _parse_rows(rows, channels_config, df_str, dt_str, year_hint)
         return by_key.get(channel, [])
 
     # Листа нет (или Google Sheets не настроен) - запасной вариант
@@ -368,7 +424,7 @@ def get_extra_paid_groups(date_from, date_to) -> dict:
 
     rows = _fetch_google_rows(month_label)
     if rows and len(rows) >= 2:
-        by_key, extra_headers = _parse_rows(rows[1:], channels_config, df_str, dt_str, year_hint)
+        by_key, extra_headers = _parse_rows(rows, channels_config, df_str, dt_str, year_hint)
         result = {}
         for name in extra_headers:
             if by_key.get(name):
