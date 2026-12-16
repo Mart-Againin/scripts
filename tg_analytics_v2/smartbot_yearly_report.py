@@ -19,9 +19,9 @@ smartbot_yearly_report.py — разовый отчёт по каналу за 2
       (можно дополнить через smartbot_manual.csv).
   Посевы и бюджет на промо — paid_placements (лист Google «Месяц Год» или
       registry/paid_placements.json). Для месяцев без данных — «-».
-  Прирост подписчиков — registry/history_db.json (месяцы, которые вёл
-      проект). Telegram не отдаёт помесячный прирост за 2 года задним
-      числом, поэтому недостающее — через smartbot_manual.csv.
+  Прирост подписчиков — график роста подписчиков из статистики канала Telegram
+      (глубину истории определяет Telegram), поверх него — registry/
+      history_db.json. Что не нашлось — через smartbot_manual.csv.
 
 smartbot_manual.csv (необязательно) — ручные значения, ПЕРЕКРЫВАЮТ собранные:
     ym,growth,budget,seeding_reach,stories_count,stories_reach
@@ -30,7 +30,8 @@ smartbot_manual.csv (необязательно) — ручные значени
 
 ФОРМУЛЫ (как в образце):
   Общий охват  = Охват постов + Охват сторис + Посевы
-  Действия     = реакции + комментарии + репосты + голоса
+  Действия     = реакции + комментарии + репосты + голоса (реакции, репосты и
+                 комментарии выводятся отдельными строками)
   ERR          = Действия / Охват постов × 100
   «Суммарно за год»     — сумма по месяцам (ERR и средний охват — от сумм)
   «В среднем за месяц»  — как СРЗНАЧ в вашей таблице: среднее по месяцам, где
@@ -63,6 +64,9 @@ ROWS = [  # (ключ, подпись, формат)
     ("budget",        "Бюджет на промо",    "int"),
     ("growth",        "Followers прирост",  "int"),
     ("actions",       "Число действий",     "int"),
+    ("reactions",     "Реакции",            "int"),
+    ("forwards",      "Репосты",            "int"),
+    ("comments",      "Комментарии",        "int"),
     ("err",           "ERR",                "pct"),
     ("posts_count",   "Число постов",       "int"),
     ("stories_count", "Число сторис",       "int"),
@@ -88,7 +92,8 @@ def aggregate_year(monthly: dict, months: list[str]) -> dict:
 
     s, a = {}, {}
     for key in ("posts_reach", "seeding", "stories_reach", "budget",
-                "actions", "posts_count", "stories_count"):
+                "actions", "reactions", "forwards", "comments",
+                "posts_count", "stories_count"):
         v = vals(key, months)
         s[key] = sum(v) if v else None
         a[key] = (sum(v) / len(v)) if v else None   # как СРЗНАЧ: пустые месяцы пропускаются
@@ -184,7 +189,8 @@ def build_excel(path: Path, channel_title: str, years: list[int], results: dict,
         avg = (d["posts_reach"] / d["posts_count"]) if d.get("posts_reach") and d.get("posts_count") else None
         row = {"total_reach": tot, "posts_reach": d.get("posts_reach"), "seeding": d.get("seeding"),
                "stories_reach": d.get("stories_reach"), "budget": d.get("budget"), "growth": d.get("growth"),
-               "actions": d.get("actions"), "err": err, "posts_count": d.get("posts_count"),
+               "actions": d.get("actions"), "reactions": d.get("reactions"),
+               "forwards": d.get("forwards"), "comments": d.get("comments"), "err": err, "posts_count": d.get("posts_count"),
                "stories_count": d.get("stories_count"), "avg_post": avg}
         wm.append([ym] + [("-" if row[k] is None else (round(row[k], 2) if k in ("err", "avg_post") else row[k]))
                           for k, _, _ in ROWS])
@@ -224,12 +230,16 @@ async def collect_posts(client, entity, since: datetime, tz) -> dict:
                     cur[k] += st[k]
         else:
             singles.append({"date": msg.date, **st})
-    out = defaultdict(lambda: {"posts_count": 0, "posts_reach": 0, "actions": 0})
+    out = defaultdict(lambda: {"posts_count": 0, "posts_reach": 0, "actions": 0,
+                               "reactions": 0, "forwards": 0, "comments": 0})
     for p in singles + list(albums.values()):
         ym = _local(p["date"], tz).strftime("%Y-%m")
         out[ym]["posts_count"] += 1
         out[ym]["posts_reach"] += p["views"]
         out[ym]["actions"] += p["actions"]
+        out[ym]["reactions"] += p["reactions"]
+        out[ym]["forwards"] += p["forwards"]
+        out[ym]["comments"] += p["comments"]
     return dict(out)
 
 
@@ -263,6 +273,53 @@ async def collect_stories(client, entity, since: datetime, tz) -> dict | None:
         log.warning(f"Сторис: не удалось прочитать архив: {e}")
         return None
     return dict(out)
+
+
+async def collect_growth_graph(client, entity, tz) -> dict:
+    """Прирост подписчиков по месяцам из статистики канала Telegram
+    (график «Подписчики», stats.getBroadcastStats). Нужны права админа.
+    Возвращает {ym: прирост за месяц}; пусто, если график недоступен.
+    Прирост месяца = подписчиков на конец месяца − на конец предыдущего,
+    поэтому самый ранний месяц графика посчитать нельзя."""
+    try:
+        from telethon.tl.functions.stats import GetBroadcastStatsRequest, LoadAsyncGraphRequest
+        from telethon.tl.types import StatsGraphAsync, StatsGraphError
+        try:
+            st = await client(GetBroadcastStatsRequest(channel=entity))
+        except Exception as e:
+            dc = getattr(e, "new_dc", None)
+            if not dc:
+                raise
+            sender = await client._borrow_exported_sender(dc)
+            try:
+                st = await sender.send(GetBroadcastStatsRequest(channel=entity))
+            finally:
+                await client._return_exported_sender(sender)
+        g = st.growth_graph   # абсолютное число подписчиков (followers_graph — относительный)
+        if isinstance(g, StatsGraphAsync):
+            g = await client(LoadAsyncGraphRequest(token=g.token))
+        if isinstance(g, StatsGraphError):
+            raise RuntimeError(g.error)
+        return growth_from_graph_json(g.json.data, tz)
+    except Exception as e:
+        log.warning(f"График подписчиков из статистики Telegram недоступен: {e}")
+        return {}
+
+
+def growth_from_graph_json(raw: str, tz) -> dict:
+    data = json.loads(raw)
+    cols = {c[0]: c[1:] for c in data["columns"]}
+    xs, ys = cols["x"], cols["y0"]
+    last = {}   # последняя точка каждого месяца
+    for x, y in sorted(zip(xs, ys)):
+        ym = datetime.fromtimestamp(x / 1000, tz).strftime("%Y-%m")
+        last[ym] = y
+    out, prev = {}, None
+    for ym in sorted(last):
+        if prev is not None:
+            out[ym] = last[ym] - last[prev]
+        prev = ym
+    return out
 
 
 def collect_paid(channel_key: str, ym: str) -> dict:
@@ -333,13 +390,16 @@ async def main_async(args):
 
     posts = await collect_posts(client, entity, since, TZ)
     stories = await collect_stories(client, entity, since, TZ)
+    graph_growth = await collect_growth_graph(client, entity, TZ)
     await client.disconnect()
 
     CACHE_DIR.mkdir(exist_ok=True)
     (CACHE_DIR / f"{username}_posts.json").write_text(
         json.dumps({"posts": posts, "stories": stories}, ensure_ascii=False, indent=1), encoding="utf-8")
 
-    growth = load_growth_from_history(channel_key)
+    growth_tg = graph_growth
+    growth = {**growth_tg, **load_growth_from_history(channel_key)}   # history_db важнее графика
+    log.info(f"Прирост подписчиков: из графика Telegram — {len(growth_tg)} мес., всего с history_db — {len(growth)}")
     today = datetime.now(TZ).date()
     monthly = {}
     for y in years:
@@ -351,6 +411,9 @@ async def main_async(args):
                 "posts_count": p.get("posts_count") or None,
                 "posts_reach": p.get("posts_reach") or None,
                 "actions": p.get("actions") if p else None,
+                "reactions": p.get("reactions") if p else None,
+                "forwards": p.get("forwards") if p else None,
+                "comments": p.get("comments") if p else None,
                 "stories_count": s.get("stories_count") or None,
                 "stories_reach": s.get("stories_reach") or None,
                 "seeding": paid["seeding"], "budget": paid["budget"],
